@@ -1,215 +1,219 @@
-"""0/1 Knapsack Blitz -- adaptive hybrid exact solver (Kiko).
+"""0/1 Knapsack Blitz -- exact solver, Python 3.13, standard library only.
 
-Reads one batch from /input/<id>.in, writes one answer line per case to
-/output/<id>.out (stdin/stdout are a local-test fallback only).
+Reads the batch of cases from /input/<id>.in and writes one answer line
+per case to /output/<id>.out. When /input is absent (local testing) it
+reads standard input and writes to standard output instead.
 
-Per case the router measures the cheapest exact method and runs it:
-  * all items fit            -> their total value (bound 4)
-  * DP over capacities       -> when n*W is small (bound 1)
-  * DP over values           -> when n*sum(values) is small (bound 2)
-  * meet-in-the-middle       -> when n is small (bound 3)
-  * branch-and-bound         -> fallback safety net, integer-only
-    fractional bound (no float anywhere in a pruning decision)
-
-Stdlib only. Deterministic: same input bytes -> same output bytes.
+Method router, per case (n = usable items, those with weight <= W):
+  (a) every usable item fits        -> answer is their total value
+  (b) n * W small                   -> DP over capacities
+  (c) n * total value small         -> DP over values
+  (d) n small                       -> meet in the middle, Pareto-pruned
+  (e) otherwise                     -> branch and bound, fractional bound
+                                        computed with integers only
+The router estimates the work of each applicable method and runs the
+cheapest one, so every case the rules guarantee is answered fast.
 """
 
 import os
 import sys
 from bisect import bisect_right
+from functools import cmp_to_key
 
-DP_CELL_LIMIT = 2_000_000
-MITM_MAX_N = 34
+INF = 1 << 62
+# A DP array is only built while its size stays in this range; the rules
+# guarantee at least one of the four bounds holds for every case.
+DP_LIMIT = 2000000
 
 
-def solve_capacity(items, W):
-    """Max value, DP over capacities. items: list of (w, v), all w <= W, v > 0.
-
-    dp[c] = best value with capacity exactly c (monotone, so dp[W] is it).
-    Inner step is one list comprehension per item (measured ~2x faster
-    than two C-level map passes: 81 ms vs 164 ms per 1.2M-cell case).
-    The right-hand side is fully built before the slice assignment, and
-    both slices it reads are copies, so there is no aliasing.
-    """
+def dp_capacity(items, W):
+    """Max value for each capacity 0..W; one list comprehension per item."""
     dp = [0] * (W + 1)
     for w, v in items:
-        dp[w:] = [a if a >= b else b
-                  for a, b in zip(dp[w:], (x + v for x in dp[:W + 1 - w]))]
+        dp[w:] = [x if x >= y else y
+                  for x, y in zip(dp[w:], map(v.__add__, dp))]
     return dp[W]
 
 
-def solve_value(items, W, tot_v):
-    """Max value, DP over values. dp[x] = min weight reaching value x."""
-    INF = 1 << 62
-    dp = [INF] * (tot_v + 1)
+def dp_value(items, W, total_v):
+    """Min weight for each achievable value; answer is the largest value
+    whose minimum weight fits in W."""
+    dp = [INF] * (total_v + 1)
     dp[0] = 0
     for w, v in items:
-        dp[v:] = [a if a <= b else b
-                  for a, b in zip(dp[v:], (x + w for x in dp[:tot_v + 1 - v]))]
-    for val in range(tot_v, -1, -1):
-        if dp[val] <= W:
-            return val
-    return 0
-
-
-def _pareto_subsets(items, W):
-    """Pareto frontier of subset (weight, value) pairs: weights ascending,
-    values strictly increasing, no pair dominated by another."""
-    pairs = [(0, 0)]
-    for w, v in items:
-        pairs += [(a + w, b + v) for a, b in pairs if a + w <= W]
-    pairs.sort()
-    ws, vs = [], []
-    best = -1
-    for a, b in pairs:
-        if b > best:
-            best = b
-            ws.append(a)
-            vs.append(b)
-    return ws, vs
-
-
-def solve_mitm(items, W):
-    """Meet-in-the-middle over Pareto-pruned subset lists of both halves."""
-    half = len(items) // 2
-    lw, lv = _pareto_subsets(items[:half], W)
-    rw, rv = _pareto_subsets(items[half:], W)
-    ans = 0
-    for a, b in zip(lw, lv):
-        i = bisect_right(rw, W - a) - 1
-        if i >= 0:
-            t = b + rv[i]
-            if t > ans:
-                ans = t
-    return ans
-
-
-def solve_branch_bound(items, W):
-    """Fallback: depth-first branch-and-bound.
-
-    Unreachable on inputs that meet the brief's four bounds (the router
-    only reaches this when n*W > 2e6, n*sum(v) > 2e6 and n > 34, which
-    leaves only the all-fit bound -- already handled before the router),
-    so this is a safety net for off-spec inputs, not a scored path.
-
-    Items ordered by value density (float used ONLY for the search order,
-    never for a pruning decision). The upper bound is the fractional
-    knapsack bound computed with integer floor division, which is a valid
-    upper bound for the integer optimum (any integer optimum is an integer
-    not above the fractional optimum, hence not above its floor).
-    """
-    items = sorted(items, key=lambda t: t[1] / t[0], reverse=True)
-    n = len(items)
-    suf = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        suf[i] = suf[i + 1] + items[i][1]
+        dp[v:] = [x if x <= y else y
+                  for x, y in zip(dp[v:], map(w.__add__, dp))]
     best = 0
-    # stack of (index, weight_used, value_so_far)
-    stack = [(0, 0, 0)]
-    while stack:
-        i, wu, val = stack.pop()
-        if val > best:
+    for val, wt in enumerate(dp):
+        if wt <= W:
             best = val
-        if i >= n or val + suf[i] <= best:
-            continue
-        # integer fractional bound from item i onward
-        rem = W - wu
-        bound = val
-        j = i
-        while j < n and rem > 0:
-            wj, vj = items[j]
-            if wj <= rem:
-                bound += vj
-                rem -= wj
-            else:
-                bound += (rem * vj) // wj
-                rem = 0
-            j += 1
-        if bound <= best:
-            continue
-        w, v = items[i]
-        if wu + w <= W:
-            stack.append((i + 1, wu + w, val + v))
-        stack.append((i + 1, wu, val))
     return best
 
 
-def solve_case(nums, pos, n, W):
-    """Solve one case; items are flat pairs in nums starting at pos."""
-    if W <= 0 or n <= 0:
+def _subsets(part, W):
+    """All (weight, value) pairs of a half, pruned to weight <= W."""
+    subs = [(0, 0)]
+    for w, v in part:
+        subs += [(sw + w, sv + v) for sw, sv in subs if sw + w <= W]
+    return subs
+
+
+def meet_in_middle(items, W):
+    """Split in two halves, Pareto-prune the right half, binary-search it."""
+    half = len(items) // 2
+    left = _subsets(items[:half], W)
+    right = _subsets(items[half:], W)
+    # Pareto-prune both halves (weight asc, value desc, then keep only
+    # strictly increasing values): a pair another pair beats on both
+    # weight and value can never be part of an optimum.
+    left.sort(key=lambda p: (p[0], -p[1]))
+    pruned_left = []
+    best = -1
+    for w, v in left:
+        if v > best:
+            best = v
+            pruned_left.append((w, v))
+    left = pruned_left
+    right.sort(key=lambda p: (p[0], -p[1]))
+    rw = []
+    rv = []
+    best = -1
+    for w, v in right:
+        if v > best:
+            best = v
+            rw.append(w)
+            rv.append(v)
+    ans = 0
+    for w, v in left:
+        i = bisect_right(rw, W - w) - 1
+        if i >= 0:
+            tot = v + rv[i]
+            if tot > ans:
+                ans = tot
+    return ans
+
+
+def _density_cmp(a, b):
+    """Order by value per weight, descending, with integers only."""
+    left = a[1] * b[0]
+    right = b[1] * a[0]
+    if left > right:
+        return -1
+    if left < right:
+        return 1
+    return b[1] - a[1]
+
+
+def branch_and_bound(items, W):
+    """Depth-first search with a fractional upper bound computed with
+    integers only (no floats anywhere in the pruning)."""
+    ordered = sorted(items, key=cmp_to_key(_density_cmp))
+    n = len(ordered)
+    best = 0
+    # Stack entries: (index, remaining capacity, value so far).
+    stack = [(0, W, 0)]
+    while stack:
+        i, rem, val = stack.pop()
+        if i >= n:
+            if val > best:
+                best = val
+            continue
+        # Fractional upper bound from item i onward, integers only.
+        bound = val
+        r = rem
+        j = i
+        while j < n:
+            w, v = ordered[j]
+            if w <= r:
+                bound += v
+                r -= w
+            else:
+                bound += (r * v) // w
+                break
+            j += 1
+        if bound <= best:
+            continue
+        w, v = ordered[i]
+        if w <= rem:
+            stack.append((i + 1, rem - w, val + v))
+        stack.append((i + 1, rem, val))
+    return best
+
+
+def solve_case(items, W):
+    """items: usable items only (weight <= W, value > 0). Exact optimum."""
+    n = len(items)
+    if n == 0 or W <= 0:
         return 0
-    items = []
-    tot_w = 0
-    tot_v = 0
-    end = pos + 2 * n
-    for i in range(pos, end, 2):
-        w = nums[i]
-        v = nums[i + 1]
-        if w <= W and v > 0:
-            items.append((w, v))
-            tot_w += w
-            tot_v += v
-    m = len(items)
-    if m == 0:
-        return 0
-    if tot_w <= W:
-        return tot_v
-    # Cost model (element operations, roughly): capacity DP does two
-    # C-level passes per cell, value DP the same, MITM builds ~2^(m/2)
-    # subsets per half in comprehensions plus a sort.
-    cap_cost = m * W if m * W <= DP_CELL_LIMIT else None
-    val_cost = m * tot_v if m * tot_v <= DP_CELL_LIMIT else None
-    mitm_cost = (1 << (m // 2 + 1)) * 6 if m <= MITM_MAX_N else None
-    best_cost = None
-    best_method = None
-    for cost, method in ((cap_cost, 0), (val_cost, 1), (mitm_cost, 2)):
-        if cost is not None and (best_cost is None or cost < best_cost):
-            best_cost = cost
-            best_method = method
-    if best_method == 0:
-        return solve_capacity(items, W)
-    if best_method == 1:
-        return solve_value(items, W, tot_v)
-    if best_method == 2:
-        return solve_mitm(items, W)
-    return solve_branch_bound(items, W)
+    total_w = 0
+    total_v = 0
+    for w, v in items:
+        total_w += w
+        total_v += v
+    if total_w <= W:
+        return total_v
+
+    cost_cap = n * W if W <= DP_LIMIT else None
+    cost_val = n * total_v if total_v <= DP_LIMIT else None
+    cost_mitm = (n * (1 << (n // 2))) if n <= 34 else None
+
+    # Run the cheapest applicable method.
+    if cost_mitm is not None and (
+            (cost_cap is None or cost_mitm < cost_cap)
+            and (cost_val is None or cost_mitm < cost_val)):
+        return meet_in_middle(items, W)
+    if cost_cap is not None and (cost_val is None or cost_cap <= cost_val):
+        return dp_capacity(items, W)
+    if cost_val is not None:
+        return dp_value(items, W, total_v)
+    if cost_mitm is not None:
+        return meet_in_middle(items, W)
+    return branch_and_bound(items, W)
+
+
+def solve_all(data):
+    """Parse the whole batch and solve every case, in input order."""
+    nums = list(map(int, data.split()))
+    if not nums:
+        return []
+    t = nums[0]
+    idx = 1
+    out = []
+    for _ in range(t):
+        n = nums[idx]
+        W = nums[idx + 1]
+        idx += 2
+        items = []
+        for _ in range(n):
+            w = nums[idx]
+            v = nums[idx + 1]
+            idx += 2
+            if w <= W and v > 0:
+                items.append((w, v))
+        out.append(solve_case(items, W))
+    return out
 
 
 def main():
-    in_path = None
-    out_path = None
-    if os.path.isdir("/input"):
-        names = sorted(fn for fn in os.listdir("/input") if fn.endswith(".in"))
-        if names:
-            in_path = os.path.join("/input", names[0])
-            os.makedirs("/output", exist_ok=True)
-            out_path = os.path.join("/output", names[0][:-3] + ".out")
-    if in_path is None:
-        data = sys.stdin.buffer.read()
-    else:
-        with open(in_path, "rb") as f:
+    names = []
+    try:
+        names = [nm for nm in os.listdir("/input") if nm.endswith(".in")]
+    except OSError:
+        names = []
+    if names:
+        name = sorted(names)[0]
+        with open(os.path.join("/input", name), "rb") as f:
             data = f.read()
-    nums = list(map(int, data.split()))
-    if not nums:
-        answers = []
+        answers = solve_all(data)
+        os.makedirs("/output", exist_ok=True)
+        out_name = name[:-3] + ".out"
+        with open(os.path.join("/output", out_name), "w") as f:
+            f.write("\n".join(map(str, answers)))
+            f.write("\n")
     else:
-        t = nums[0]
-        pos = 1
-        answers = []
-        for _ in range(t):
-            n = nums[pos]
-            W = nums[pos + 1]
-            pos += 2
-            answers.append(str(solve_case(nums, pos, n, W)))
-            pos += 2 * n
-    out = "\n".join(answers)
-    if answers:
-        out += "\n"
-    if out_path is None:
-        sys.stdout.write(out)
-    else:
-        with open(out_path, "w") as f:
-            f.write(out)
+        answers = solve_all(sys.stdin.buffer.read())
+        sys.stdout.write("\n".join(map(str, answers)))
+        sys.stdout.write("\n")
 
 
 if __name__ == "__main__":
